@@ -53,7 +53,95 @@ public:
         return true;
     }
     
+    bool set_adapter_property(const std::string& property, GVariant* value) {
+        GError* error = nullptr;
+        GVariant* result = g_dbus_connection_call_sync(
+            connection,
+            "org.bluez",
+            adapter_path.c_str(),
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            g_variant_new("(ssv)", "org.bluez.Adapter1", property.c_str(), value),
+            nullptr,
+            G_DBUS_CALL_FLAGS_NONE,
+            -1,
+            nullptr,
+            &error
+        );
+        
+        if (error) {
+            std::cerr << "Failed to set " << property << ": " << error->message << std::endl;
+            g_error_free(error);
+            return false;
+        }
+        
+        if (result) {
+            g_variant_unref(result);
+        }
+        
+        return true;
+    }
+    
+    bool get_adapter_powered() {
+        GError* error = nullptr;
+        GVariant* result = g_dbus_connection_call_sync(
+            connection,
+            "org.bluez",
+            adapter_path.c_str(),
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            g_variant_new("(ss)", "org.bluez.Adapter1", "Powered"),
+            G_VARIANT_TYPE("(v)"),
+            G_DBUS_CALL_FLAGS_NONE,
+            -1,
+            nullptr,
+            &error
+        );
+        
+        if (error) {
+            g_error_free(error);
+            return false;
+        }
+        
+        GVariant* value;
+        g_variant_get(result, "(v)", &value);
+        gboolean powered = g_variant_get_boolean(value);
+        
+        g_variant_unref(value);
+        g_variant_unref(result);
+        
+        return powered;
+    }
+    
+    bool power_on_adapter() {
+        if (get_adapter_powered()) {
+            std::cout << "Adapter already powered on" << std::endl;
+            return true;
+        }
+        
+        std::cout << "Powering on Bluetooth adapter..." << std::endl;
+        if (!set_adapter_property("Powered", g_variant_new_boolean(TRUE))) {
+            return false;
+        }
+        
+        // Wait a moment for adapter to power on
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        
+        if (!get_adapter_powered()) {
+            std::cerr << "Failed to power on adapter" << std::endl;
+            return false;
+        }
+        
+        std::cout << "Adapter powered on successfully" << std::endl;
+        return true;
+    }
+    
     bool start_scan() {
+        // First ensure adapter is powered on
+        if (!power_on_adapter()) {
+            return false;
+        }
+        
         GError* error = nullptr;
         GVariant* result = g_dbus_connection_call_sync(
             connection,
@@ -413,24 +501,61 @@ public:
             return;
         }
         
+        // Check if bluetoothd is running
+        GError* error = nullptr;
+        GVariant* result = g_dbus_connection_call_sync(
+            connection,
+            "org.bluez",
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            nullptr,
+            G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
+            G_DBUS_CALL_FLAGS_NONE,
+            -1,
+            nullptr,
+            &error
+        );
+        
+        if (error) {
+            std::cerr << "BlueZ service not available. Make sure bluetooth service is running:" << std::endl;
+            std::cerr << "  sudo systemctl start bluetooth" << std::endl;
+            g_error_free(error);
+            return;
+        }
+        
+        if (result) {
+            g_variant_unref(result);
+        }
+        
         if (!start_scan()) {
+            std::cerr << "\nTroubleshooting tips:" << std::endl;
+            std::cerr << "  1. Ensure Bluetooth service is running: sudo systemctl start bluetooth" << std::endl;
+            std::cerr << "  2. Check adapter exists: hciconfig" << std::endl;
+            std::cerr << "  3. Unblock Bluetooth if needed: sudo rfkill unblock bluetooth" << std::endl;
             return;
         }
         
         std::cout << "Searching for device with service UUID: " << TARGET_SERVICE_UUID << std::endl;
         
-        // Scan for a few seconds
+        // Scan for a longer period and check for devices more thoroughly
         bool found = false;
-        for (int i = 0; i < 20 && !found; i++) {
+        for (int i = 0; i < 40 && !found && running; i++) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             
             auto devices = get_devices();
             for (const auto& dev_path : devices) {
+                // Try to get UUIDs
                 auto uuids = get_property_string_array(dev_path, "org.bluez.Device1", "UUIDs");
                 
+                // Also check if device is already connected with our service
                 for (const auto& uuid : uuids) {
                     if (uuid == TARGET_SERVICE_UUID) {
+                        std::string name = get_property_string(dev_path, "org.bluez.Device1", "Name");
+                        std::string addr = get_property_string(dev_path, "org.bluez.Device1", "Address");
                         std::cout << "Found target device: " << dev_path << std::endl;
+                        if (!name.empty()) std::cout << "  Name: " << name << std::endl;
+                        if (!addr.empty()) std::cout << "  Address: " << addr << std::endl;
                         device_path = dev_path;
                         found = true;
                         break;
@@ -439,12 +564,20 @@ public:
                 
                 if (found) break;
             }
+            
+            if (i % 4 == 0 && i > 0) {
+                std::cout << "Still scanning... (" << devices.size() << " devices found)" << std::endl;
+            }
         }
         
         stop_scan();
         
         if (!found) {
-            std::cerr << "Device not found!" << std::endl;
+            std::cerr << "\nDevice not found!" << std::endl;
+            std::cerr << "Make sure your BLE device is:" << std::endl;
+            std::cerr << "  - Powered on and advertising" << std::endl;
+            std::cerr << "  - Within range" << std::endl;
+            std::cerr << "  - Broadcasting the service UUID: " << TARGET_SERVICE_UUID << std::endl;
             return;
         }
         
@@ -452,14 +585,22 @@ public:
             return;
         }
         
-        // Wait for services to be resolved
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        // Wait longer for services to be resolved on Debian
+        std::cout << "Waiting for services to be discovered..." << std::endl;
+        std::this_thread::sleep_for(std::chrono::seconds(3));
         
         char_path = find_characteristic(TARGET_SERVICE_UUID, TARGET_CHAR_UUID);
         
         if (char_path.empty()) {
             std::cerr << "Characteristic not found!" << std::endl;
-            return;
+            std::cerr << "Trying to wait longer for service resolution..." << std::endl;
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            char_path = find_characteristic(TARGET_SERVICE_UUID, TARGET_CHAR_UUID);
+            
+            if (char_path.empty()) {
+                std::cerr << "Still not found. The device may not expose this characteristic." << std::endl;
+                return;
+            }
         }
         
         std::cout << "Found characteristic: " << char_path << std::endl;
